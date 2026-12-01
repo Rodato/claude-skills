@@ -17,6 +17,7 @@ Uso:
 Ignorar: ~/.config/jornada/ignorar.txt (o $JORNADA_IGNORAR). Una regla por línea:
   mi-repo                  el repo entero (igual se nombra en el resumen)
   mi-repo:datos/           los cambios y archivos nuevos bajo esa ruta del repo
+  dueño/repo#12            ese PR o issue de GitHub (igual se cuenta en el resumen)
 """
 import argparse
 import json
@@ -24,11 +25,12 @@ import os
 import re
 import subprocess
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 SALTAR = {"node_modules", "venv", "__pycache__", "dist", "build"}
 DIAS_OLVIDO = 7  # más viejo que esto ya no es "en curso": es algo olvidado
+DIAS_PR_QUIETO = 30  # un PR sin movimiento desde hace más que esto va en una sola línea
 ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
 
 
@@ -49,6 +51,10 @@ def dias_desde(epoch):
     return int((time.time() - epoch) // 86400)
 
 
+def hace(dias):
+    return "de hoy" if dias == 0 else "de ayer" if dias == 1 else f"de hace {dias} días"
+
+
 # ---------------------------------------------------------------- entrada
 
 
@@ -67,18 +73,22 @@ def buscar_repos(raiz, profundidad=3):
 
 def leer_ignorar():
     f = Path(os.environ.get("JORNADA_IGNORAR", Path.home() / ".config/jornada/ignorar.txt"))
-    repos, rutas = set(), {}
+    repos, rutas, prs = set(), {}, set()
     if f.exists():
         for linea in f.read_text(encoding="utf-8").splitlines():
-            linea = linea.split("#", 1)[0].strip()
+            if linea.lstrip().startswith("#"):
+                continue
+            linea = re.sub(r"\s+#.*", "", linea).strip()  # comentario al final, sin tocar el `#` de un PR
             if not linea:
                 continue
-            if ":" in linea:
+            if re.fullmatch(r"[\w.-]+/[\w.-]+#\d+", linea):
+                prs.add(linea.lower())
+            elif ":" in linea:
                 repo, ruta = linea.split(":", 1)
                 rutas.setdefault(repo.strip().rstrip("/"), []).append(ruta.strip())
             else:
                 repos.add(linea.rstrip("/"))
-    return repos, rutas
+    return repos, rutas, prs
 
 
 def leer_notas(vault):
@@ -106,6 +116,7 @@ def leer_notas(vault):
             "repo": slug if "/" in slug else None,
             "estado": fm.get("estado", "?"),
             "actualizado": fm.get("actualizado", ""),
+            "guardada": f.stat().st_mtime,  # `actualizado:` solo trae el día; la hora sale de aquí
         })
     return notas
 
@@ -176,7 +187,7 @@ def analizar(repo, raiz, desde, emails, email_vercel, rutas_ignoradas):
             fechas = [int(x) for x in (git(repo, "log", "--branches", "--not", "--remotes", "--format=%ct") or "").split()]
             dias = dias_desde(min(fechas)) if fechas else 0
             ramas = ", ".join(f"`{b}` ({n})" for b, n in solo_locales.items())
-            txt = f"commits sin subir en {ramas}; el más viejo, de hace {plural(dias, 'día', 'días')}"
+            txt = f"commits sin subir en {ramas}; el más viejo, {hace(dias)}"
             (r["alto"] if dias > DIAS_OLVIDO else r["medio"]).append(txt)
             # Vercel solo despliega commits cuyo autor es miembro del team
             if (repo / ".vercel").is_dir() and email_vercel:
@@ -188,14 +199,22 @@ def analizar(repo, raiz, desde, emails, email_vercel, rutas_ignoradas):
     if cambios:
         mtimes = []
         for c in cambios:
+            # un archivo borrado no tiene fecha: la carpeta que lo tenía cambió al borrarlo
+            p = repo / c
+            while not p.exists() and p != repo:
+                p = p.parent
             try:
-                mtimes.append((repo / c).stat().st_mtime)
+                mtimes.append(p.stat().st_mtime)
             except OSError:
                 pass
         dias = dias_desde(min(mtimes)) if mtimes else None
         txt = f"{plural(len(cambios), 'cambio', 'cambios')} sin commit en `{rama}`"
         if dias is not None:
-            txt += f"; el más viejo, de hace {plural(dias, 'día', 'días')}"
+            txt += f"; el más viejo, {hace(dias)}"
+        # los archivos nuevos suelen ser el trabajo de verdad (un módulo entero sin `git add`)
+        if nuevos:
+            muestra = ", ".join(f"`{n}`" for n in nuevos[:3]) + (" …" if len(nuevos) > 3 else "")
+            txt += f" · {plural(len(nuevos), 'archivo nuevo', 'archivos nuevos')} sin seguir: {muestra}"
         (r["alto"] if dias is not None and dias > DIAS_OLVIDO else r["medio"]).append(txt)
 
     if (repo / ".vercel").is_dir() and email_vercel:
@@ -208,13 +227,21 @@ def analizar(repo, raiz, desde, emails, email_vercel, rutas_ignoradas):
         r["medio"].append(f"{len(stashes)} stash{'es' if len(stashes) > 1 else ''}; el más viejo, del {min(stashes)}")
 
     wt = git(repo, "worktree", "list", "--porcelain") or ""
-    sucios = []
+    sucios, de_agentes = [], 0
     for ruta in [l[9:] for l in wt.splitlines() if l.startswith("worktree ")][1:]:
         n = len((git(ruta, "status", "--porcelain") or "").splitlines())
-        if n:
+        if not n:
+            continue
+        # los que deja Claude Code al aislar un subagente: restos de una sesión, no trabajo en curso
+        if "/.claude/worktrees/agent-" in ruta:
+            de_agentes += 1
+        else:
             sucios.append(f"`{Path(ruta).name}` ({n})")
     if sucios:
         r["medio"].append(f"{plural(len(sucios), 'worktree', 'worktrees')} con cambios sin commit: {', '.join(sucios)}")
+    if de_agentes:
+        r["info"].append(f"{plural(de_agentes, 'worktree', 'worktrees')} de subagentes (`.claude/worktrees/agent-*`) "
+                         "con cambios sin commit: restos de sesiones de Claude Code")
 
     if upstream:
         atras = int(git(repo, "rev-list", "--count", f"HEAD..{upstream}") or 0)
@@ -227,8 +254,8 @@ def analizar(repo, raiz, desde, emails, email_vercel, rutas_ignoradas):
     # tu actividad en la ventana
     autor = [a for e in emails for a in ("--author", e)]
     log = git(repo, "log", "--branches", "--remotes", "--no-merges", "--fixed-strings", *autor,
-              f"--since={desde}", "--format=%h|%cs|%s") or ""
-    r["mios"] = [l.split("|", 2) for l in log.splitlines() if l.count("|") >= 2]
+              f"--since={desde}", "--format=%h|%cs|%ct|%s") or ""
+    r["mios"] = [l.split("|", 3) for l in log.splitlines() if l.count("|") >= 3]
 
     # para el CI en GitHub
     url = git(repo, "remote", "get-url", "origin") or ""
@@ -264,37 +291,58 @@ def gh_buscar(query, q):
         return None
 
 
-def seccion_github(con_actividad):
+def ref(item):
+    return f"{item['repository']['nameWithOwner']}#{item['number']}"
+
+
+def sin_ignorados(items, ignorados):
+    """Saca los nulos y lo ignorado; devuelve lo que queda y cuántos se ignoraron."""
+    vivos = [i for i in items or [] if i]
+    quedan = [i for i in vivos if ref(i).lower() not in ignorados]
+    return quedan, len(vivos) - len(quedan)
+
+
+def seccion_github(con_actividad, prs_ignorados):
     print("\n## GitHub")
     if sh(["gh", "auth", "status"], timeout=15) is None:
         print("gh sin sesión o sin red: PRs, issues y CI sin revisar.")
         return
+    limite = (date.today() - timedelta(days=DIAS_PR_QUIETO)).isoformat()
     prs = gh_buscar(Q_PRS, "is:pr is:open author:@me archived:false")
     print("### Tus PRs abiertos")
+    vivos, n_ign = sin_ignorados(prs, prs_ignorados)
+    quietos = [p for p in vivos if p["updatedAt"][:10] < limite]
     if prs is None:
         print("(no se pudo consultar)")
-    elif not [p for p in prs if p]:
+    elif not vivos:
         print("(ninguno)")
-    for p in prs or []:
-        if not p:
+    for p in vivos:
+        if p in quietos:
             continue
         nodos = p["commits"]["nodes"]
         ci = ((nodos[0]["commit"].get("statusCheckRollup") or {}).get("state") if nodos else None) or "sin CI"
         borrador = " [borrador]" if p["isDraft"] else ""
-        print(f"- {p['repository']['nameWithOwner']}#{p['number']}{borrador} «{p['title']}» · CI: {ci}"
+        print(f"- {ref(p)}{borrador} «{p['title']}» · CI: {ci}"
               f" · revisión: {p['reviewDecision'] or 'ninguna'} · {p['updatedAt'][:10]}")
+    if quietos:
+        print(f"- Sin movimiento hace más de {DIAS_PR_QUIETO} días: "
+              + ", ".join(f"{ref(p)} ({p['updatedAt'][:10]})" for p in quietos))
+    if n_ign:
+        print(f"- ({plural(n_ign, 'PR ignorado', 'PRs ignorados')} en ignorar.txt)")
     for titulo, q in [("Te piden revisión", "is:pr is:open review-requested:@me archived:false"),
                       ("Issues asignados", "is:issue is:open assignee:@me archived:false")]:
         print(f"### {titulo}")
         items = gh_buscar(Q_ITEMS, q)
+        vivos, n_ign = sin_ignorados(items, prs_ignorados)
         if items is None:
             print("(no se pudo consultar)")
-        elif not [i for i in items if i]:
+        elif not vivos:
             print("(ninguno)")
-        for i in items or []:
-            if i:
-                de = f" de {i['author']['login']}" if i.get("author") else ""
-                print(f"- {i['repository']['nameWithOwner']}#{i['number']} «{i['title']}»{de} · {i['updatedAt'][:10]}")
+        for i in vivos:
+            de = f" de {i['author']['login']}" if i.get("author") else ""
+            print(f"- {ref(i)} «{i['title']}»{de} · {i['updatedAt'][:10]}")
+        if n_ign:
+            print(f"- ({n_ign} en ignorar.txt)")
     print("### CI en la rama principal (repos con actividad tuya)")
     hubo = False
     for r in con_actividad:
@@ -320,6 +368,13 @@ def seccion_github(con_actividad):
 # ---------------------------------------------------------------- salida
 
 
+def nota_al_dia(n, dia, epoch):
+    """`actualizado:` solo trae el día: si es el mismo del commit, decide la hora en que se guardó la nota."""
+    if n["actualizado"] != dia:
+        return n["actualizado"] > dia
+    return n["guardada"] >= epoch
+
+
 def etiqueta(r):
     if not r["notas"]:
         return ""
@@ -341,7 +396,7 @@ def main():
     raiz = Path(os.path.expanduser(a.raiz)).resolve()
     email_global = sh(["git", "config", "--global", "user.email"]) or ""
     email_vercel = a.email_vercel or email_global
-    repos_ignorados, rutas_ignoradas = leer_ignorar()
+    repos_ignorados, rutas_ignoradas, prs_ignorados = leer_ignorar()
     notas = leer_notas(a.notas)
 
     resultados, ignorados = [], []
@@ -381,7 +436,7 @@ def main():
     con_actividad = [r for r in resultados if r["mios"]]
     print(f"\n## Tu actividad desde «{a.desde}»")
     for r in con_actividad:
-        h, fecha, asunto = r["mios"][0]
+        h, fecha, _, asunto = r["mios"][0]
         print(f"- {r['nombre']}{etiqueta(r)}: {plural(len(r['mios']), 'commit', 'commits')}; "
               f"el último, {h} del {fecha} «{asunto}»")
     if not con_actividad:
@@ -391,16 +446,20 @@ def main():
         print("\n## Bitácora atrasada (commits más nuevos que la nota del proyecto)")
         atrasadas = []
         for r in con_actividad:
-            ultimo = max(f for _, f, _ in r["mios"])
-            if r["notas"] and all(n["actualizado"] < ultimo for n in r["notas"]):
-                fechas = ", ".join(f"«{n['nombre']}» {n['actualizado'] or 'sin fecha'}" for n in r["notas"])
-                atrasadas.append(f"- {r['nombre']}: último commit {ultimo}; nota {fechas}")
+            epoch = max(int(ct) for _, _, ct, _ in r["mios"])
+            dia = datetime.fromtimestamp(epoch).strftime("%Y-%m-%d")
+            if r["notas"] and not any(nota_al_dia(n, dia, epoch) for n in r["notas"]):
+                fechas = ", ".join(
+                    f"«{n['nombre']}» {n['actualizado'] or 'sin fecha'}"
+                    + (f" (guardada {datetime.fromtimestamp(n['guardada']):%H:%M})" if n["actualizado"] == dia else "")
+                    for n in r["notas"])
+                atrasadas.append(f"- {r['nombre']}: último commit {datetime.fromtimestamp(epoch):%Y-%m-%d %H:%M}; nota {fechas}")
             elif not r["notas"]:
                 atrasadas.append(f"- {r['nombre']}: tiene commits tuyos y ninguna nota lo nombra en `carpeta:` ni en `repo:`")
         print("\n".join(atrasadas) or "(al día)")
 
     if a.gh:
-        seccion_github(con_actividad)
+        seccion_github(con_actividad, prs_ignorados)
 
 
 if __name__ == "__main__":

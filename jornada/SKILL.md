@@ -38,10 +38,20 @@ Todo en paralelo:
 
 1. **Repos**: `python3 <skill-dir>/scripts/repos.py --desde "24 hours ago" --notas <vault> --gh` (comando exacto en `LOCAL.md`). Si el último «Foco» tiene más de un día, ampliar `--desde` hasta esa fecha. Imprime: riesgo **alto** (operaciones a medias, repos sin remoto, trabajo sin commit o sin subir de hace más de 7 días, commits que Vercel rechazaría), **medio** (en curso, stashes, worktrees con cambios), archivos nuevos sin seguir, la actividad de Daniel, la **bitácora atrasada** (commits más nuevos que la nota del proyecto) y GitHub (PRs propios, revisiones pedidas, issues, CI rojo en la rama principal).
 2. **Todoist**: `find-tasks` con `labels: ["foco"]` (lo de anoche), `find-tasks-by-date` con `startDate: "today"`, `daysCount: 3` y `limit: 50` (vencidas y próximos 3 días) y `find-completed-tasks` de hoy con el `responsibleUser` de `LOCAL.md`.
-3. **Calendario**: `list_events` de mañana y pasado, con `eventType: ["DEFAULT", "OUT_OF_OFFICE"]`.
-4. **Correo**: `search_threads` con `in:inbox category:primary newer_than:2d` y `view: THREAD_VIEW_SUMMARY`. Solo para encontrar a alguien que espera respuesta de Daniel: no leer hilos enteros salvo que uno vaya a ser prioridad.
-5. **Slack**: `slack_search_public_and_private` con `channel_types: "im,mpim"`, `filters: "after:<ayer>"` y `sort: "timestamp"`. Lo mismo: quién quedó esperando a Daniel.
-6. **Esta sesión**: qué se pidió, qué quedó hecho, qué se decidió y por qué, qué se intentó y falló (un callejón anotado le ahorra una hora a mañana) y qué dijo Daniel que iba a hacer.
+3. **Calendario**: `list_events` de mañana y pasado, con `eventType: ["DEFAULT", "OUT_OF_OFFICE"]`, una vez por **cada** calendario de `LOCAL.md` (sin `calendarId` solo sale el principal). Si `LOCAL.md` dice que el principal trae bloques espejo de los otros, no contarlos dos veces: vale el evento original.
+4. **Correo**, tres consultas. El pendiente se cierra por lo que se ve, no por recuerdo: Daniel manda borradores sin avisar.
+   - **Quién espera**: `search_threads` con `newer_than:2d -in:sent -category:promotions -category:social` y `view: THREAD_VIEW_SUMMARY` (con el conector de Gmail, `category:primary` devuelve vacío aunque haya correo). No leer hilos enteros salvo que uno vaya a ser prioridad. Un hilo cuyo último mensaje es de Daniel no espera nada de él; para verlo, `get_thread` con `messageFormat: "MINIMAL"`.
+   - **Qué salió**: `search_threads` con `in:sent newer_than:2d` y `view: THREAD_VIEW_SUMMARY`. Solo esto prueba que un correo se envió.
+   - **Qué sigue en borrador**: `list_drafts` con `query: "newer_than:7d"` (trae destinatarios y fecha). Solo esto prueba que algo sigue en borrador; si no aparece en ninguna de las dos, se dice así.
+5. **Slack**, dos consultas con `slack_search_public_and_private`, `filters: "after:<ayer>"` y `sort: "timestamp"`:
+   - **DMs**: `channel_types: "im,mpim"`.
+   - **Menciones en canales**: `channel_types: "public_channel,private_channel"` y `keywords: ["<@USUARIO>"]`, con el usuario de `LOCAL.md` (el ID entre `<@…>` es lo que encuentra las menciones).
+
+   En las dos: alguien espera a Daniel si el último mensaje de la conversación o del hilo no es suyo. Lo que Daniel ya respondió sirve para «Ya resuelto».
+6. **Drive**, dos consultas con `search_files`, `excludeContentSnippets: true` e `includeRichMetadata: true`:
+   - **Le asignaron algo**: `query: "followUp = 'any'"`, `pageSize: 50`. Cuenta solo lo que tiene `lastCommentedTime` dentro de la ventana: el resto son asignaciones viejas que nadie cerró (hay de 2024).
+   - **Qué se movió**: `query: "modifiedTime > '<ayer>T00:00:00-05:00'"`, `orderBy: "modifiedTime desc"`, `pageSize: 20`. Sirve para cerrar tareas de «enviar», «compartir» o «revisar el documento X».
+7. **Esta sesión**: qué se pidió, qué quedó hecho, qué se decidió y por qué, qué se intentó y falló (un callejón anotado le ahorra una hora a mañana) y qué dijo Daniel que iba a hacer.
 
 ### 2. Cerrar cabos
 
@@ -52,7 +62,7 @@ Cada hallazgo va en un solo grupo:
 - **Fechas en 72 h**: tareas con fecha y reuniones del calendario que piden preparación. Si mañana hay un bloque «Fuera de la oficina», decirlo.
 - **En curso**: lo que se movió hoy (commits, sesión) y se va a enfriar.
 - **Importante, no urgente**: lo que sirve a la meta grande de un proyecto activo.
-- **Ya resuelto**: tareas abiertas que la evidencia cierra (correo enviado, PR mergeado, DM respondido). Se cierran en Todoist (`complete-tasks`) y se dicen en una línea.
+- **Ya resuelto**: tareas abiertas que la evidencia cierra (correo en `in:sent`, PR mergeado, DM o hilo respondido, documento compartido o comentario resuelto en Drive). Un borrador no cierra nada. Se cierran en Todoist (`complete-tasks`) y se dicen en una línea.
 - **Estacionado**: el resto, con nombre.
 - **Hecho hoy**: una línea por proyecto.
 
@@ -113,12 +123,12 @@ Bitácora al día: <proyectos>; tablero regenerado.
 Jornada cerrada.
 ```
 
-Omitir las líneas vacías. Si un riesgo ya salió anoche y sigue igual, agregar «si es a propósito, lo paso a ignorar» (`~/.config/jornada/ignorar.txt`, formato en el encabezado del script). Terminar siempre con «Jornada cerrada.» y no ofrecer arrancar nada ahora.
+Omitir las líneas vacías. Si un riesgo o un PR viejo ya salió anoche y sigue igual, agregar «si es a propósito, lo paso a ignorar» (`~/.config/jornada/ignorar.txt`: un repo, una ruta de un repo o un PR `dueño/repo#N`; formato en el encabezado del script). Terminar siempre con «Jornada cerrada.» y no ofrecer arrancar nada ahora.
 
 ## Mañana
 
 1. Leer las tareas con `foco` y el último comentario «Foco …» de cada una (`find-comments`).
-2. Correr el script con `--desde` en la hora del comentario («2026-11-30 22:10»), y mirar el calendario de hoy, el correo y los DMs desde esa hora, y lo completado en Todoist desde anoche.
+2. Correr el script con `--desde` en la hora del comentario («2026-11-30 22:10»), repetir las consultas de la noche (calendario de hoy en todos los calendarios; correo, enviados y borradores; DMs y menciones; Drive) desde esa hora, y mirar lo completado en Todoist desde anoche. Slack acepta la hora exacta (`after`, en Unix); Gmail y Drive van por fecha, así que lo anterior a la hora del comentario se descarta a mano.
 3. Marcar cada prioridad: **sigue**, **ya está** (con la evidencia: se cierra en Todoist y se le quita `foco`) o **cambió** (qué cambió). Si algo nuevo le gana a una por la precedencia de arriba, entra y la otra sale; actualizar etiquetas y comentarios.
 4. Responder:
 
