@@ -52,7 +52,7 @@ Qué cambia en la jornada de un proyecto:
 - **Máximo tres** por jornada. El resto va a «Estacionado», con nombre, para que deje de ocupar la cabeza.
 - **`foco` por alcance.** La jornada general pone y quita `foco` en todas las tareas, y quedan tres en total. La de un proyecto solo pone y quita `foco` en las tareas de sus secciones; las de otros proyectos no se tocan. Si con las de afuera quedan más de tres, decirlo en una línea («con las de afuera quedan 5 con foco»): la próxima jornada general las deja en tres.
 - **Fechas absolutas** (`2026-12-01`, nunca «mañana» dentro de Todoist). Hora de Bogotá. Antes de las 05:00 la noche sigue siendo del día anterior y «mañana» es la fecha de hoy.
-- **Corto.** La respuesta cabe en una pantalla. Máximo **una** pregunta por jornada, y solo si falta algo grande que no está en ningún lado (una fecha, una promesa a alguien).
+- **Corto.** La respuesta cabe en una pantalla. Máximo **una** pregunta por jornada, y solo si falta algo grande que no está en ningún lado (una fecha, una promesa a alguien). El «¿Las reparto?» de la mañana no cuenta.
 - **Un saludo con un pedido no es una jornada.** «Buenos días, revisa X» es un pedido: se atiende X. La jornada corre cuando el saludo va solo o cuando Daniel pregunta por dónde arrancar.
 - **Modo:** lo dicen sus palabras («cierro» → noche, «arranco» → mañana). Si no, la hora: desde las 15:00, noche; antes, mañana.
 
@@ -170,11 +170,27 @@ Primero se resuelve el alcance, como de noche.
    3. …
    Nuevo desde anoche: <solo si algo entró o salió>
    Fuera de <alcance>: <lo que vence hoy y las reuniones de hoy>
+   Reparto: 1 → <sesión>, 2 → <sesión>; la 3 queda aquí. ¿Las reparto?
    ```
 
-   En un proyecto, la primera línea es «Hoy en <alcance> (2026-12-01):» y lleva la de «Fuera de»; en la general, no.
+   En un proyecto, la primera línea es «Hoy en <alcance> (2026-12-01):» y lleva la de «Fuera de»; en la general, no. La línea de «Reparto» sale del paso 5.
 
-   Sin más preguntas: que Daniel arranque.
+   Sin más preguntas que la del reparto: que Daniel arranque.
+5. **Repartir**: solo en la jornada general y solo si `LOCAL.md` trae los comandos de las sesiones por proyecto. Cada prioridad se manda a la sesión de su proyecto, para que un Claude la trabaje allá mientras esta sesión queda libre.
+   - **Destino**: la sesión cuyo `universo` es el de la nota del proyecto (lista en `LOCAL.md`). Si no tiene sesión, queda aquí.
+   - **Qué se reparte**: solo las prioridades cuyo primer paso es trabajo para Claude. Si es algo que solo hace Daniel (una llamada, firmar), queda aquí.
+   - **Una sesión, un encargo**: dos prioridades de la misma sesión van juntas, en orden, porque dos Claude en el mismo repo se pisan.
+   - **Antes de proponerlo**, mirar el estado de las sesiones (comando en `LOCAL.md`). Si el Claude de una sesión destino está trabajando (`working`), decirlo en la línea de «Reparto» y no abrir otro encima salvo que Daniel lo pida. Si el estado marca una cuenta equivocada (pasa tras reiniciar el Mac), decirlo en una línea.
+   - **Con el «sí»**: abrir en cada sesión una pestaña «Foco <n>» con un encargo que una sesión sin contexto pueda arrancar:
+
+     ```
+     Prioridad de hoy (jornada 2026-12-01): <Qué>.
+     Tarea en Todoist: «<título>» (sección «<sección>»). Su último comentario «Foco …» trae por qué ahora, el primer paso y cuándo queda lista: leelo primero.
+     Primer paso: <…>
+     Entrá por la nota del proyecto como siempre. Al terminar, dejá la bitácora con `proyectos` y cerrá o comentá la tarea en Todoist.
+     ```
+
+     Responder una línea por sesión con dónde quedó cada una. Lo que pase allá se sigue allá: si Daniel pregunta cómo va, se mira el estado.
 
 Si no hay ninguna tarea con `foco` (en el alcance), decirlo en una línea y hacer la noche en versión corta (pasos 1 a 4, ventana de 24 h) para dejar las tres de hoy.
 
