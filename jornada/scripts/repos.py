@@ -6,6 +6,7 @@ Solo lee: nunca hace commit, push, stash, fetch, rebase ni escribe en los repos
 
 Uso:
   python3 repos.py [--raiz ~/Dev] [--desde "24 hours ago"] [--notas VAULT] [--gh]
+                   [--proyecto NOMBRE|CARPETA [--solo-alcance]]
 
   --desde   ventana para "tu actividad" (cualquier fecha que entienda `git log --since`).
   --notas   carpeta de notas de proyecto con frontmatter `carpeta:`, `estado:` y
@@ -13,6 +14,15 @@ Uso:
             nota quedó atrás de los commits.
   --gh      suma tus PRs abiertos, las revisiones que te piden, los issues asignados
             y el CI de la rama principal de los repos con actividad (necesita `gh`).
+  --proyecto  limita todo a un proyecto (necesita --notas). Acepta el nombre de un
+            universo (todas sus ramas vivas), el de un proyecto, o una carpeta: si
+            la carpeta está dentro del repo de un proyecto, el alcance es su
+            universo entero; si no es de ninguno, sigue general. Las notas llevan
+            `universo:`, `proyecto:`, `ambito:`, `cliente:` y, opcional,
+            `buscar:` (términos extra separados por comas: personas, dominios).
+  --solo-alcance  imprime el alcance (notas, secciones de Todoist, repos,
+            términos, reuniones) y termina, sin revisar los repos. Sale con
+            código 2 si el nombre no existe o es ambiguo.
 
 Ignorar: ~/.config/jornada/ignorar.txt (o $JORNADA_IGNORAR). Una regla por línea:
   mi-repo                  el repo entero (igual se nombra en el resumen)
@@ -24,7 +34,9 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
+import unicodedata
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -108,10 +120,19 @@ def leer_notas(vault):
                 fm[k.strip()] = v.split("#")[0].strip().strip("\"'")
         carpeta = fm.get("carpeta", "")
         slug = fm.get("repo", "").lower()
-        if not carpeta.startswith(("~", "/")) and "/" not in slug:
-            continue
+        ruta = re.search(r"Ruta para agentes: `([^`]+)`", texto)
+        # todas las notas cuentan para el alcance; las que no traen `carpeta:` ni `repo:` no casan con ningún repo
+        if "proyecto" not in fm and fm.get("tipo") != "universo":
+            continue  # el tablero y otras notas de sistema
         notas.append({
             "nombre": f.stem,
+            "proyecto": fm.get("proyecto") or f.stem,
+            "universo": fm.get("universo") or f.stem,
+            "tipo": fm.get("tipo", ""),
+            "ambito": fm.get("ambito", ""),
+            "cliente": fm.get("cliente", ""),
+            "buscar": fm.get("buscar", ""),
+            "reuniones": ruta.group(1) if ruta else None,
             "carpeta": Path(os.path.expanduser(carpeta)).resolve() if carpeta.startswith(("~", "/")) else None,
             "repo": slug if "/" in slug else None,
             "estado": fm.get("estado", "?"),
@@ -121,14 +142,142 @@ def leer_notas(vault):
     return notas
 
 
+def dentro(ruta, carpeta):
+    """`ruta` es `carpeta` o está debajo, sin distinguir mayúsculas (el disco del Mac no las distingue)."""
+    r, c = [p.casefold() for p in ruta.parts], [p.casefold() for p in carpeta.parts]
+    return r[:len(c)] == c
+
+
 def notas_del_repo(repo, slug, notas):
     """Por `repo:` (owner/nombre en GitHub) o, si no, por `carpeta:`."""
     def coincide(n):
         if slug and n["repo"] == slug.lower():
             return True
         c = n["carpeta"]
-        return c is not None and (c == repo or c.is_relative_to(repo) or repo.is_relative_to(c))
+        return c is not None and (dentro(c, repo) or dentro(repo, c))
     return [n for n in notas if coincide(n)]
+
+
+def slug_de(repo):
+    url = git(repo, "remote", "get-url", "origin") or ""
+    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", url)
+    return m.group(1) if m else None
+
+
+# ---------------------------------------------------------------- alcance
+
+
+def normalizar(texto):
+    t = unicodedata.normalize("NFKD", texto)
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", " ", t.casefold()).strip()
+
+
+def resolver_alcance(valor, notas):
+    """Devuelve el alcance ({tipo, nombre, notas, motivo}) o None si queda general.
+    Sale con código 2 si el nombre no existe o es ambiguo."""
+    proyectos = [n for n in notas if n["tipo"] != "universo"]
+    vivos = [n for n in proyectos if n["estado"] != "cerrado"]
+
+    def nota_universo(u):
+        return next((n for n in notas if n["tipo"] == "universo" and normalizar(n["universo"]) == normalizar(u)), None)
+
+    def proyecto(n, motivo):
+        return {"tipo": "proyecto", "nombre": n["proyecto"], "notas": [n],
+                "nota_universo": nota_universo(n["universo"]), "motivo": motivo}
+
+    def universo(u, motivo):
+        ramas = [n for n in vivos if normalizar(n["universo"]) == normalizar(u)]
+        ramas = ramas or [n for n in proyectos if normalizar(n["universo"]) == normalizar(u)]
+        propia = nota_universo(u)
+        if len(ramas) == 1 and not propia:
+            return proyecto(ramas[0], motivo)
+        return {"tipo": "universo", "nombre": u, "notas": ramas, "nota_universo": propia, "motivo": motivo}
+
+    if valor.startswith(("/", "~", ".")):
+        ruta = Path(os.path.expanduser(valor)).resolve()
+        casan = [n for n in proyectos if n["carpeta"] and dentro(ruta, n["carpeta"])]
+        if not casan:
+            return None
+        hondo = max(len(n["carpeta"].parts) for n in casan)  # la carpeta más específica
+        casan = [n for n in casan if len(n["carpeta"].parts) == hondo]
+        universos = sorted({n["universo"] for n in casan})
+        if len(universos) > 1:
+            print(f"Alcance ambiguo: {ruta} es de {', '.join(universos)}. Pásame el nombre.")
+            sys.exit(2)
+        return universo(universos[0], f"por la carpeta {ruta}")
+
+    q = normalizar(valor)
+    todos_u = sorted({n["universo"] for n in notas})
+    vivos_u = sorted({n["universo"] for n in vivos})
+    exactos = [u for u in todos_u if normalizar(u) == q]
+    if exactos:
+        return universo(exactos[0], "por nombre")
+    exactos = [n for n in proyectos if q in (normalizar(n["proyecto"]), normalizar(n["nombre"]))]
+    if exactos:
+        return proyecto(exactos[0], "por nombre")
+
+    patron = re.compile(r"\b" + re.escape(q))  # que empiece palabra: «ev» no casa con «revestidos»
+    sub_u = {u for u in vivos_u if patron.search(normalizar(u))}
+    sub_p = [n for n in vivos if patron.search(normalizar(n["proyecto"])) or patron.search(normalizar(n["nombre"]))]
+    sueltos = [n for n in sub_p if n["universo"] not in sub_u]
+    if len(sub_u) == 1 and not sueltos:
+        return universo(sub_u.pop(), "por nombre")
+    if not sub_u and len(sub_p) == 1:
+        return proyecto(sub_p[0], "por nombre")
+    if not sub_u and not sub_p:
+        print(f"Ningún proyecto vivo se llama «{valor}». Universos: {', '.join(vivos_u)}")
+    else:
+        opciones = [f"{u} (universo)" for u in sorted(sub_u)] + [f"{n['proyecto']} (de {n['universo']})" for n in sueltos]
+        print(f"Alcance ambiguo: «{valor}» puede ser {', '.join(opciones)}. Pásame el nombre exacto.")
+    sys.exit(2)
+
+
+def terminos(alcance):
+    """Palabras para reconocer lo del proyecto en correo, Slack, calendario y Drive."""
+    vistos, salida = set(), []
+    for n in alcance["notas"]:
+        crudos = [n["universo"], n["proyecto"], n["repo"].split("/")[1] if n["repo"] else ""]
+        crudos += re.split(r"\s*[·,/]\s*", n["cliente"]) + re.split(r"\s*,\s*", n["buscar"])
+        crudos += [n["carpeta"].name] if n["carpeta"] else []
+        for t in crudos:
+            t = t.strip()
+            if t and t not in ("—", "-", "?") and t.casefold() not in vistos:
+                vistos.add(t.casefold())
+                salida.append(t)
+    return salida
+
+
+def imprimir_alcance(alcance):
+    a = alcance
+    print(f"# Alcance: {a['tipo']} {a['nombre']} ({a['motivo']})")
+    print("Notas: " + ", ".join(f"{n['nombre']} ({n['estado']})" for n in a["notas"]))
+    secciones = {}
+    for n in a["notas"]:
+        if n["estado"] == "cerrado":
+            continue
+        donde = {"plural": "Plural", "personal": "Personal"}.get(n["ambito"], n["ambito"] or "?")
+        extra = " (pausado: sus tareas viven en la nota)" if n["estado"] == "pausado" else ""
+        secciones.setdefault(donde, []).append(f"«{n['proyecto']}»{extra}")
+    print("Todoist: " + (" · ".join(f"{p} › {', '.join(s)}" for p, s in secciones.items()) or "(ninguna sección)"))
+    repos = []
+    for n in a["notas"]:
+        if n["carpeta"] or n["repo"]:
+            fila = f"{str(n['carpeta']).replace(str(Path.home()), '~') if n['carpeta'] else '(sin carpeta)'}" \
+                   + (f" ({n['repo']})" if n["repo"] else "")
+            if fila not in repos:
+                repos.append(fila)
+    print("Repos: " + (", ".join(repos) or "(ninguno)"))
+    print("Términos: " + ", ".join(terminos(a)))
+    rutas, filtro = [], ("universo", a["nombre"]) if a["tipo"] == "universo" else ("proyecto", a["nombre"])
+    for n in a["notas"]:
+        if n["reuniones"] and n["reuniones"] not in rutas:
+            rutas.append(n["reuniones"])
+    u = a.get("nota_universo")
+    if u and u["reuniones"] and (a["tipo"] == "universo" or not rutas) and u["reuniones"] not in rutas:
+        rutas.append(u["reuniones"])
+    print("Reuniones: " + (" · ".join(f"`{r}`" for r in rutas) + f" (filtrar por `{filtro[0]}: {filtro[1]}`)"
+                           if rutas else "(sin ruta en las notas)"))
 
 
 def plural(n, uno, varios):
@@ -258,9 +407,7 @@ def analizar(repo, raiz, desde, emails, email_vercel, rutas_ignoradas):
     r["mios"] = [l.split("|", 3) for l in log.splitlines() if l.count("|") >= 3]
 
     # para el CI en GitHub
-    url = git(repo, "remote", "get-url", "origin") or ""
-    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", url)
-    r["slug"] = m.group(1) if m else None
+    r["slug"] = slug_de(repo)
     por_defecto = (git(repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD") or "").removeprefix("origin/")
     if not por_defecto:
         for b in ("main", "master"):
@@ -295,14 +442,17 @@ def ref(item):
     return f"{item['repository']['nameWithOwner']}#{item['number']}"
 
 
-def sin_ignorados(items, ignorados):
-    """Saca los nulos y lo ignorado; devuelve lo que queda y cuántos se ignoraron."""
+def sin_ignorados(items, ignorados, slugs=None):
+    """Saca los nulos, lo ignorado y, si hay alcance, lo de otros repos.
+    Devuelve lo que queda y cuántos se ignoraron."""
     vivos = [i for i in items or [] if i]
+    if slugs is not None:
+        vivos = [i for i in vivos if i["repository"]["nameWithOwner"].lower() in slugs]
     quedan = [i for i in vivos if ref(i).lower() not in ignorados]
     return quedan, len(vivos) - len(quedan)
 
 
-def seccion_github(con_actividad, prs_ignorados):
+def seccion_github(con_actividad, prs_ignorados, slugs=None):
     print("\n## GitHub")
     if sh(["gh", "auth", "status"], timeout=15) is None:
         print("gh sin sesión o sin red: PRs, issues y CI sin revisar.")
@@ -310,7 +460,7 @@ def seccion_github(con_actividad, prs_ignorados):
     limite = (date.today() - timedelta(days=DIAS_PR_QUIETO)).isoformat()
     prs = gh_buscar(Q_PRS, "is:pr is:open author:@me archived:false")
     print("### Tus PRs abiertos")
-    vivos, n_ign = sin_ignorados(prs, prs_ignorados)
+    vivos, n_ign = sin_ignorados(prs, prs_ignorados, slugs)
     quietos = [p for p in vivos if p["updatedAt"][:10] < limite]
     if prs is None:
         print("(no se pudo consultar)")
@@ -333,7 +483,7 @@ def seccion_github(con_actividad, prs_ignorados):
                       ("Issues asignados", "is:issue is:open assignee:@me archived:false")]:
         print(f"### {titulo}")
         items = gh_buscar(Q_ITEMS, q)
-        vivos, n_ign = sin_ignorados(items, prs_ignorados)
+        vivos, n_ign = sin_ignorados(items, prs_ignorados, slugs)
         if items is None:
             print("(no se pudo consultar)")
         elif not vivos:
@@ -389,6 +539,8 @@ def main():
     ap.add_argument("--desde", default="24 hours ago")
     ap.add_argument("--notas", default=os.environ.get("JORNADA_NOTAS"))
     ap.add_argument("--gh", action="store_true")
+    ap.add_argument("--proyecto", default=None, help="nombre de un universo o proyecto, o una carpeta")
+    ap.add_argument("--solo-alcance", action="store_true")
     ap.add_argument("--email-vercel", default=None,
                     help="autor que acepta Vercel; por defecto, el user.email global de git")
     a = ap.parse_args()
@@ -399,20 +551,41 @@ def main():
     repos_ignorados, rutas_ignoradas, prs_ignorados = leer_ignorar()
     notas = leer_notas(a.notas)
 
+    alcance = None
+    if a.proyecto:
+        if not notas:
+            print("--proyecto necesita --notas (las notas dicen qué repos son de cada proyecto).")
+            sys.exit(2)
+        alcance = resolver_alcance(a.proyecto, notas)
+        if alcance:
+            imprimir_alcance(alcance)
+        else:
+            print(f"# Alcance: general (la carpeta {a.proyecto} no es de ningún proyecto)")
+        if a.solo_alcance:
+            return
+        print()
+    en_alcance = {id(n) for n in alcance["notas"]} if alcance else None
+
     resultados, ignorados = [], []
     for repo in buscar_repos(raiz):
         nombre = str(repo.relative_to(raiz))
+        slug = slug_de(repo)
+        suyas = notas_del_repo(repo, slug, notas)
+        if en_alcance is not None and not any(id(n) in en_alcance for n in suyas):
+            continue
         if nombre in repos_ignorados:
             ignorados.append(nombre)
             continue
         emails = sorted({e for e in (email_global, git(repo, "config", "user.email")) if e})
         r = analizar(repo, raiz, a.desde, emails, email_vercel, rutas_ignoradas)
-        r["notas"] = notas_del_repo(repo, r["slug"], notas)
+        r["notas"] = suyas
         resultados.append(r)
 
     con_algo = [r for r in resultados if r["alto"] or r["medio"] or r["nuevos"]]
     print(f"# Repos · {datetime.now():%Y-%m-%d %H:%M} · actividad desde «{a.desde}»")
-    print(f"{len(resultados) + len(ignorados)} repos en {a.raiz} · {len(con_algo)} con algo pendiente"
+    print(f"{len(resultados) + len(ignorados)} repos"
+          + (f" de {alcance['nombre']}" if alcance else f" en {a.raiz}")
+          + f" · {len(con_algo)} con algo pendiente"
           + (f" · ignorados: {', '.join(ignorados)}" if ignorados else ""))
 
     for nivel, titulo in [("alto", "Alto: puede perderse o ya se olvidó"), ("medio", "Medio: en curso o guardado a un lado")]:
@@ -459,7 +632,10 @@ def main():
         print("\n".join(atrasadas) or "(al día)")
 
     if a.gh:
-        seccion_github(con_actividad, prs_ignorados)
+        slugs = None
+        if alcance:
+            slugs = {n["repo"] for n in alcance["notas"] if n["repo"]} | {r["slug"].lower() for r in resultados if r["slug"]}
+        seccion_github(con_actividad, prs_ignorados, slugs)
 
 
 if __name__ == "__main__":
