@@ -1022,7 +1022,7 @@ def scratchpads_viejos(actual: str | None):
         if not proj.is_dir():
             continue
         for e in os.scandir(proj.path):
-            if e.is_dir(follow_symlinks=False):
+            if e.is_dir(follow_symlinks=False) and proj.name != "bash-edit-diff":
                 candidatos.append(e.path)
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     filas = []
@@ -1043,7 +1043,10 @@ def scratchpads_viejos(actual: str | None):
                 if categoria(fp, False) in ("documento", "video", "audio", "datos"):
                     notables.append((st.st_size, f))
         esta = (actual and actual.startswith(c + "/")) or os.path.basename(c) == sid
-        activa = time.time() - (ultimo or os.lstat(c).st_mtime) < 6 * 3600
+        # Una sesión puede estar en uso aunque su scratchpad no cambie: manda el transcript.
+        transcripts = list(Path(real(CONFIG / "projects")).glob(f"*/{os.path.basename(c)}.jsonl"))
+        ultimo_t = max((t.stat().st_mtime for t in transcripts), default=0)
+        activa = time.time() - max(ultimo or os.lstat(c).st_mtime, ultimo_t) < 6 * 3600
         filas.append((tamano(c), c, esta, activa, ultimo, sorted(notables, reverse=True)[:4]))
     total = sum(f[0] for f in filas)
     print(f"SCRATCHPADS DE SESIONES ({corta(TMP_CLAUDE)}) · {hs(total)}")
