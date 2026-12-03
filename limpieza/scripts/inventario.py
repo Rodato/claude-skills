@@ -932,7 +932,7 @@ CACHES = [
     ("uv", "~/Library/Caches/uv", "uv cache prune"),
     ("Homebrew", "~/Library/Caches/Homebrew", "brew cleanup --prune=all"),
     ("Yarn", "~/Library/Caches/Yarn", "yarn cache clean"),
-    ("bun", "~/.bun/install/cache", "bun pm cache rm"),
+    ("bun", "~/.bun/install/cache", "bun pm cache rm (desde un proyecto con bun.lock)"),
     ("go", "~/Library/Caches/go-build", "go clean -cache"),
     ("Playwright", "~/Library/Caches/ms-playwright", "revisar: navegadores de versiones viejas"),
     ("Puppeteer", "~/.cache/puppeteer", "revisar: navegadores de versiones viejas"),
